@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>host.js selftest</title>
+<style>
+  body{background:#0c1118;color:#eef3f7;font:14px/1.5 Consolas,monospace;padding:16px}
+  .ok{color:#62e28e}.bad{color:#ff756d}
+  pre{white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h3>host.js selftest (fake console, no PS4)</h3>
+<pre id="r">running...</pre>
+<script src="./host.js"></script>
+<script>
+/* Simulates the console side (chain_afunix.js REPL protocol) against the
+   in-page host installed by host.js:
+     - long-polls GET /cmd, evals, POSTs /result (double-encoded like the chain)
+     - posts sync checkpoints to POST /t
+   Exercises the 8-step runner happy path (preflight + 7 steps), the
+   "already done" refusal, a preflight NO-PLAN stop at step 1, a stage-01
+   "NOTHING fired" halt (retried twice, then step 2 fails) and a forced gate
+   failure at step 3 (safe-exit) which must stop before step 4. */
+(function () {
+  "use strict";
+  var HOST = window.__HOST;
+  var out = document.getElementById("r");
+  var lines = [], pass = 0, fail = 0;
+  function say(s) { lines.push(s); out.textContent = lines.join("\n"); }
+  function check(name, ok, detail) {
+    if (ok) { pass++; say("PASS  " + name + (detail ? "  [" + detail + "]" : "")); }
+    else { fail++; say("FAIL  " + name + (detail ? "  [" + detail + "]" : "")); }
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function waitFor(fn, ms, what) {
+    var end = Date.now() + ms;
+    return new Promise(function (resolve, reject) {
+      (function tick() {
+        var v;
+        try { v = fn(); } catch (e) { v = false; }
+        if (v) return resolve(true);
+        if (Date.now() > end) return reject(new Error("timeout: " + what));
+        setTimeout(tick, 15);
+      })();
+    });
+  }
+  function xhr(method, path, body) {
+    return new Promise(function (resolve) {
+      var x = new XMLHttpRequest();
+      x.open(method, path, true);
+      x.onreadystatechange = function () {
+        if (x.readyState === 4) resolve({ s: x.status, t: x.responseText });
+      };
+      if (body != null) { x.setRequestHeader("Content-Type", "text/plain"); x.send(String(body)); }
+      else x.send(null);
+    });
+  }
+  function syncCheckpoint(tag, detail) {
+    var x = new XMLHttpRequest();
+    x.open("POST", "/t", false);
+    x.setRequestHeader("Content-Type", "application/x-www-form-urlencoded");
+    x.send("tag=" + encodeURIComponent(tag) + "&detail=" + encodeURIComponent(detail));
+    return { s: x.status, t: x.responseText };
+  }
+  function resetRun() {
+    HOST.jb.state = "idle"; HOST.jb.steps = []; HOST.jb.err = null;
+    HOST.jb.ok = null; HOST.jb.step = 0; HOST.jb.phase = ""; HOST.jb.from = 1;
+  }
+
+  /* ---- fake console -------------------------------------------------- */
+  var received = [];
+  var faultPreflight = false, faultSafe = false, faultHalt = false;
+  function fakeEval(cmd) {
+    if (cmd.indexOf("PREFLIGHT-1404") >= 0) {
+      if (faultPreflight) {
+        return { preflight: "PREFLIGHT-1404", read_only: true, verdict: "NO-PLAN", ok: false,
+                 free_runs: ["0x43+29", "0x1ae0+2656"], gate_runs: ["0x60000+704"],
+                 q_window: "0x41..0x4b", failed: ["f1_window", "f7_any_gate"], plan: null,
+                 why: "no free window fits this boot's DMEM map" };
+      }
+      return { preflight: "PREFLIGHT-1404", read_only: true, verdict: "PLAN-OK", ok: true,
+               free_runs: ["0xea0+1632"], gate_runs: ["0x60002+702"], q_window: "0x41..0x4b",
+               failed: [], plan: { q: "0x41", Z: "0x1041", ORD0: "0xea0", NEED: 345 } };
+    }
+    if (cmd.length > 100000) {
+      if (faultHalt) {
+        return { HALTED: "assertion failed -- NOTHING fired, no pool opened",
+                 E_plan: { f1_window: false } };
+      }
+      return { JLE: true, bad: 0, sy_call: true };
+    }
+    if (cmd.length > 8000) return "H4 ready (selftest)";
+    if (cmd.indexOf("safe:window.__SR_SAFE") >= 0 && cmd.length < 1000) {
+      /* Returns a STRING like the real JSON.stringify(...) literal, so the
+         fake console JSON.stringify()s it again - the double-encoded body
+         the real chain's ser() posts. The happy path uses the answer real
+         14.04 hardware gives after the JLE patch: safe true, but the later
+         srRun() early-return rewrote VERDICT to NO-WINDOW. */
+      return faultSafe ? '{"safe":false,"verdict":null}'
+                       : '{"safe":true,"verdict":"NO-WINDOW"}';
+    }
+    if (cmd === "H4.load()") return JSON.stringify({ passed: true });
+    if (cmd === "H4.mapit()") return JSON.stringify({ spotBad: 0 });
+    if (cmd === "H4.check()") return JSON.stringify({ ready: true });
+    if (cmd === "H4.go('LAUNCH')") return JSON.stringify({ started: true });
+    return "ERR:unknown command";
+  }
+  function consoleLoop() {
+    var x = new XMLHttpRequest();
+    x.open("GET", "/cmd", true);
+    x.onreadystatechange = function () {
+      if (x.readyState !== 4) return;
+      if (x.status === 200 && x.responseText) {
+        var cmd = x.responseText;
+        received.push(cmd);
+        var outv = fakeEval(cmd);
+        var y = new XMLHttpRequest();
+        y.open("POST", "/result", true);
+        y.setRequestHeader("Content-Type", "text/plain");
+        y.onreadystatechange = function () { if (y.readyState === 4) consoleLoop(); };
+        y.send(JSON.stringify(outv));   /* same serialization as chain's ser() */
+      } else {
+        consoleLoop();
+      }
+    };
+    x.onerror = function () { setTimeout(consoleLoop, 50); };
+    x.send(null);
+  }
+
+  (async function () {
+    try {
+      /* 1. sync XHR to /t works and answers before send() returns */
+      var cp = syncCheckpoint("AA1-BOOT", "selftest sync checkpoint");
+      check("sync POST /t status 200 + body ok", cp.s === 200 && cp.t === "ok",
+            "s=" + cp.s + " t=" + cp.t);
+      check("log line landed in feed",
+            HOST.feed.some(function (e) { return e.k === "log" && e.t.indexOf("AA1-BOOT") >= 0; }));
+
+      /* 2. non-virtual XHR still reaches the real static file, including an
+            absolute same-origin path rewritten to page-relative */
+      var r1 = await new Promise(function (res) {
+        var x = new XMLHttpRequest(); x.open("GET", "README.md", true);
+        x.onreadystatechange = function () { if (x.readyState === 4) res({ s: x.status, t: x.responseText }); };
+        x.send(null);
+      });
+      check("real XHR relative GET README.md", r1.s === 200 && r1.t.indexOf("1404hen") >= 0, "s=" + r1.s);
+      var r2 = await new Promise(function (res) {
+        var x = new XMLHttpRequest(); x.open("GET", "/README.md", true);
+        x.onreadystatechange = function () { if (x.readyState === 4) res({ s: x.status, t: x.responseText }); };
+        x.send(null);
+      });
+      check("real XHR absolute /README.md rewritten to relative", r2.s === 200 && r2.t.indexOf("1404hen") >= 0, "s=" + r2.s);
+      var r3 = await new Promise(function (res) {
+        var x = new XMLHttpRequest(); x.open("GET", "stages/00_preflight.js", true);
+        x.onreadystatechange = function () { if (x.readyState === 4) res({ s: x.status, t: x.responseText }); };
+        x.send(null);
+      });
+      check("preflight stage is served and carries its marker",
+            r3.s === 200 && r3.t.indexOf("PREFLIGHT-1404") >= 0, "s=" + r3.s);
+
+      /* 3. fake console long-poll makes page_alive true */
+      consoleLoop();
+      await waitFor(function () { return HOST.lastPoll && Date.now() - HOST.lastPoll < 5000; }, 3000, "first /cmd poll");
+      var st0 = JSON.parse((await xhr("GET", "/jbstat", null)).t);
+      check("/jbstat reports page_alive", st0.page_alive === true && st0.state === "idle",
+            "state=" + st0.state + " alive=" + st0.page_alive);
+
+      /* 4. happy path: all 8 gates pass */
+      var jb0 = JSON.parse((await xhr("GET", "/jb", null)).t);
+      check("GET /jb starts run", jb0.ok === true && jb0.state === "running" && jb0.total === 8);
+      await waitFor(function () { return HOST.jb.state === "done" || HOST.jb.state === "failed"; }, 15000, "run 1 finish");
+      var st1 = JSON.parse((await xhr("GET", "/jbstat", null)).t);
+      check("run 1 state done", st1.state === "done" && st1.ok === true, "state=" + st1.state + " err=" + st1.err);
+      check("run 1 eight steps all ok", st1.steps.length === 8 && st1.steps.every(function (s) { return s.ok; }),
+            "steps=" + st1.steps.length);
+      check("run 1 sent exactly 8 commands in order", received.length === 8 &&
+            received[0].indexOf("PREFLIGHT-1404") >= 0 &&
+            received[1].length > 100000 && received[2].indexOf("__SR_SAFE") >= 0 &&
+            received[3].length > 8000 && received[4] === "H4.load()" &&
+            received[5] === "H4.mapit()" && received[6] === "H4.check()" &&
+            received[7] === "H4.go('LAUNCH')", "n=" + received.length);
+      check("feed ends with JB-DONE", HOST.feed.some(function (e) { return e.k === "log" && e.t.indexOf("JB-DONE") >= 0; }));
+
+      /* 5. second press refused */
+      var jb1 = JSON.parse((await xhr("GET", "/jb", null)).t);
+      check("second /jb refused with already done", jb1.ok === false && jb1.why === "already done", "why=" + jb1.why);
+
+      /* 6. preflight NO-PLAN: stops at step 1, stage 01 is never sent */
+      faultPreflight = true;
+      received = [];
+      resetRun();
+      var jb2 = JSON.parse((await xhr("GET", "/jb", null)).t);
+      check("GET /jb restarts after reset (preflight test)", jb2.ok === true);
+      await waitFor(function () { return HOST.jb.state === "done" || HOST.jb.state === "failed"; }, 15000, "preflight-fail finish");
+      var stP = JSON.parse((await xhr("GET", "/jbstat", null)).t);
+      check("preflight NO-PLAN fails at step 1", stP.state === "failed" && stP.step === 1 && stP.steps.length === 1,
+            "state=" + stP.state + " step=" + stP.step + " steps=" + stP.steps.length);
+      check("preflight failure says cold boot and nothing fired",
+            String(stP.err).indexOf("cannot host the exploit plan") >= 0 &&
+            String(stP.err).indexOf("cold boot") >= 0 &&
+            String(stP.err).indexOf("nothing was fired") >= 0 &&
+            String(stP.err).indexOf("free_runs") >= 0, String(stP.err).slice(0, 140));
+      check("preflight failure sent only 1 command (stage 01 never sent)", received.length === 1, "n=" + received.length);
+
+      /* 7. stage-01 halt that fired NOTHING: retried twice, then fails at step 2 */
+      faultPreflight = false;
+      faultHalt = true;
+      received = [];
+      resetRun();
+      var jb3 = JSON.parse((await xhr("GET", "/jb", null)).t);
+      check("GET /jb restarts after reset (halt test)", jb3.ok === true);
+      await waitFor(function () { return HOST.jb.state === "done" || HOST.jb.state === "failed"; }, 20000, "halt finish");
+      var stH = JSON.parse((await xhr("GET", "/jbstat", null)).t);
+      check("stage-01 NOTHING-fired halt fails at step 2 after 2 retries",
+            stH.state === "failed" && stH.step === 2 &&
+            stH.steps.length === 2 && stH.steps[1].ok === false,
+            "state=" + stH.state + " step=" + stH.step + " steps=" + stH.steps.length);
+      check("halt test sent preflight + 3 attempts = 4 commands", received.length === 4, "n=" + received.length);
+      check("halt error says halted BEFORE firing and cold boot",
+            String(stH.err).indexOf("halted BEFORE firing") >= 0 &&
+            String(stH.err).indexOf("cold boot") >= 0, String(stH.err).slice(0, 140));
+      check("feed logged JB2-RETRY twice",
+            HOST.feed.filter(function (e) { return e.k === "log" && e.t.indexOf("JB2-RETRY") >= 0; }).length === 2);
+
+      /* 8. forced gate failure at step 3 (safe-exit) must stop before step 4 */
+      faultHalt = false;
+      faultSafe = true;
+      received = [];
+      resetRun();
+      var jb4 = JSON.parse((await xhr("GET", "/jb", null)).t);
+      check("GET /jb restarts after reset (safe-exit test)", jb4.ok === true);
+      await waitFor(function () { return HOST.jb.state === "done" || HOST.jb.state === "failed"; }, 15000, "safe-fail finish");
+      var st2 = JSON.parse((await xhr("GET", "/jbstat", null)).t);
+      check("run 4 failed at step 3", st2.state === "failed" && st2.step === 3 && st2.steps.length === 3,
+            "state=" + st2.state + " step=" + st2.step + " steps=" + st2.steps.length);
+      check("run 4 error names the missing gate",
+            String(st2.err).indexOf("does not contain '\"safe\":true'") >= 0, String(st2.err));
+      check("run 4 error includes the console's answer",
+            String(st2.err).indexOf('-- answer: {"safe":false,"verdict":null}') >= 0, String(st2.err));
+      check("run 4 sent only 3 commands (stopped before step 4)", received.length === 3, "n=" + received.length);
+      check("/jbstat tail includes JB3-GATE-FAILED",
+            st2.tail.some(function (t) { return t.indexOf("JB3-GATE-FAILED") >= 0; }), "tail=" + st2.tail.length);
+    } catch (e) {
+      check("selftest completed without exception", false, (e && e.stack) || String(e));
+    }
+    window.__SELFTEST = { done: true, pass: pass, fail: fail };
+    document.title = "SELFTEST pass=" + pass + " fail=" + fail;
+    say("");
+    say("RESULT pass=" + pass + " fail=" + fail);
+  })();
+})();
+</script>
+</body>
+</html>
